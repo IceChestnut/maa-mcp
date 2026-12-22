@@ -13,7 +13,8 @@
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   input, select, button { background:#0c0e12; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 10px; font:inherit; }
   button { cursor:pointer; }
-  button:hover { border-color:var(--accent); }
+  button:hover:not(:disabled) { border-color:var(--accent); }
+  button:disabled, input:disabled, select:disabled { opacity:0.45; cursor:not-allowed; }
   button.primary { background:#1d3557; border-color:#2b548a; }
   main { max-width:1400px; margin:0 auto; padding:16px; display:grid; gap:14px; }
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:14px; }
@@ -88,7 +89,7 @@
       <h2>
         <span>实时截图</span>
         <span class="row">
-          <select id="shotDevice"></select>
+          <select id="shotDevice" onchange="syncClickControl()"></select>
           <label class="muted"><input id="shotAuto" type="checkbox"> 自动抓图(2s)</label>
           <label class="muted"><input id="shotClick" type="checkbox" onchange="toggleClickMode()"> 允许点击</label>
           <button onclick="loadShot()">抓取</button>
@@ -145,6 +146,8 @@
 <script>
 const $ = (id) => document.getElementById(id);
 let selectedJob = null;
+let deviceMap = {};
+let isServerReady = true;
 const saved = sessionStorage.getItem('maa_admin_token') || '';
 $('token').value = saved;
 
@@ -175,7 +178,8 @@ function esc(s) {
 
 async function refreshOverview() {
   const d = await api('/admin/overview');
-  const cls = d.loading_state === 'ready' ? 'ok' : (d.loading_state.startsWith('failed') ? 'err' : 'warn');
+  isServerReady = d.loading_state === 'ready';
+  const cls = isServerReady ? 'ok' : (d.loading_state.startsWith('failed') ? 'err' : 'warn');
   const stoneLocked = d.guards.enforce_no_stone !== false;
   $('overview').innerHTML = `
     <div>状态：<b class="${cls}">${esc(d.loading_state)}</b> · 版本：${esc(d.daemon_version)}</div>
@@ -208,19 +212,46 @@ async function toggleStoneLock(enable) {
 
 async function refreshDevices() {
   const d = await api('/admin/devices');
+  deviceMap = {};
+  for (const x of d.devices) deviceMap[x.device_id] = x;
   const sel = $('shotDevice');
   const prev = sel.value;
   sel.innerHTML = d.devices.map(x => `<option value="${esc(x.device_id)}">${esc(x.device_id)}</option>`).join('');
   if (prev && d.devices.some(x => x.device_id === prev)) sel.value = prev;
+  syncClickControl();
+  const ready = d.loading_state === 'ready';
   $('devices').innerHTML = d.devices.length ? `<div class="table-wrap"><table><tr><th>ID</th><th>状态</th><th>Job</th><th>PlayTools</th><th class="nowrap">操作</th></tr>${
-    d.devices.map(x => `<tr>
+    d.devices.map(x => {
+      const busy = Boolean(x.active_job);
+      const connected = x.state === 'ready' || x.state === 'running';
+      const busyTip = busy ? ' title="任务运行中，暂不可操作"' : '';
+      return `<tr>
       <td class="nowrap">${esc(x.device_id)}</td>
       <td class="nowrap">${esc(x.state)}</td>
       <td class="nowrap">${esc(x.active_job || '-')}</td>
       <td class="nowrap">${x.playtools_reachable === undefined ? '-' : (x.playtools_reachable ? '<span class="ok">通</span>' : '<span class="err">不通</span>')}</td>
-      <td class="nowrap"><div class="actions"><button onclick="devAction('${esc(x.device_id)}','start-game')">启动</button><button onclick="devAction('${esc(x.device_id)}','connect')">连接</button><button onclick="devAction('${esc(x.device_id)}','disconnect')">断开</button><button onclick="removeDevice('${esc(x.device_id)}')">移除</button></div></td>
-    </tr>`).join('')
+      <td class="nowrap"><div class="actions">
+        <button ${(!ready || busy) ? 'disabled' : ''}${busyTip} onclick="devAction('${esc(x.device_id)}','start-game')">启动</button>
+        <button ${(!ready || busy || connected) ? 'disabled' : ''}${busyTip} onclick="devAction('${esc(x.device_id)}','connect')">连接</button>
+        <button ${(!ready || busy || !connected) ? 'disabled' : ''}${busyTip} onclick="devAction('${esc(x.device_id)}','disconnect')">断开</button>
+        <button ${busy ? 'disabled' : ''}${busyTip} onclick="removeDevice('${esc(x.device_id)}')">移除</button>
+      </div></td>
+    </tr>`;
+    }).join('')
   }</table></div>` : '<div class="muted">无设备</div>';
+}
+
+function syncClickControl() {
+  const dev = $('shotDevice').value;
+  const info = deviceMap[dev];
+  const busy = Boolean(info && info.active_job);
+  const cb = $('shotClick');
+  cb.disabled = busy || !info;
+  if (busy && cb.checked) {
+    cb.checked = false;
+    toggleClickMode();
+  }
+  cb.title = busy ? '任务运行中，禁止手动点击' : '';
 }
 
 async function addDevice() {
@@ -390,12 +421,14 @@ async function loadShot() {
   try {
     const res = await fetch('/admin/devices/' + encodeURIComponent(dev) + '/screenshot', { headers: headers() });
     if (!res.ok) throw new Error(res.status + ' ' + await res.text());
+    const mode = res.headers.get('X-Screenshot-Mode');
+    const modeLabel = mode === 'cached' ? ' · 只读预览（任务运行中）' : '';
     const blob = await res.blob();
     if ($('shot').dataset.url) URL.revokeObjectURL($('shot').dataset.url);
     const url = URL.createObjectURL(blob);
     $('shot').src = url;
     $('shot').dataset.url = url;
-    $('shotMsg').textContent = new Date().toLocaleTimeString() + ' · ' + blob.size + ' bytes';
+    $('shotMsg').textContent = new Date().toLocaleTimeString() + ' · ' + blob.size + ' bytes' + modeLabel;
   } catch (e) {
     $('shotMsg').textContent = '失败：' + e.message;
   }

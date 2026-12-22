@@ -555,6 +555,18 @@ impl Backend for MaaCoreBackend {
         if unsafe { (self.api.asst_async_screencap)(handle, 1) } == 0 {
             return Err(ToolError::Backend("AsstAsyncScreencap returned 0".into()));
         }
+        self.read_cached_image(handle)
+    }
+
+    fn cached_screenshot(&self, device_id: &DeviceId) -> Result<Vec<u8>, ToolError> {
+        let device = self.device(device_id)?;
+        let handle = device.handle.load(Ordering::SeqCst);
+        self.read_cached_image(handle)
+    }
+}
+
+impl MaaCoreBackend {
+    fn read_cached_image(&self, handle: AsstHandle) -> Result<Vec<u8>, ToolError> {
         let mut size = 1024 * 1024;
         loop {
             let mut buffer = vec![0u8; size];
@@ -579,9 +591,7 @@ impl Backend for MaaCoreBackend {
             return Ok(buffer);
         }
     }
-}
 
-impl MaaCoreBackend {
     fn abort_run(&self, device: &Arc<DeviceRuntime>, code: &str, message: &str) -> RunOutcome {
         let outcome = RunOutcome::Failed(ErrorInfo::new(code, message));
         let mut state = device.run.lock().unwrap();

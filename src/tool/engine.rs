@@ -703,6 +703,23 @@ impl Engine {
         self.inner.backend.screenshot(device_id)
     }
 
+    /// Read the backend's latest cached screenshot without blocking on or
+    /// disrupting an active job running on `device_id`.
+    pub fn cached_screenshot(&self, device_id: &DeviceId) -> Result<Vec<u8>, ToolError> {
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            prune_expired(&mut state, &self.inner.config);
+            let device = state
+                .devices
+                .get(device_id)
+                .ok_or_else(|| ToolError::DeviceNotFound(device_id.clone()))?;
+            if device.state != DeviceState::Ready && device.state != DeviceState::Running {
+                return Err(ToolError::NotConnected(device_id.clone()));
+            }
+        }
+        self.inner.backend.cached_screenshot(device_id)
+    }
+
     fn slot(&self, job_id: &JobId) -> Result<Arc<JobSlot>, ToolError> {
         let mut state = self.inner.state.lock().unwrap();
         prune_expired(&mut state, &self.inner.config);

@@ -77,6 +77,11 @@ pub trait Backend: Send + Sync + 'static {
     /// Ask the currently running job to stop. Must not block for long.
     fn cancel(&self, job_id: &JobId) -> Result<(), ToolError>;
     fn screenshot(&self, device: &DeviceId) -> Result<Vec<u8>, ToolError>;
+    /// Read the most recently captured screenshot without triggering a new
+    /// capture. Safe to call while a job is actively running on the device.
+    fn cached_screenshot(&self, device: &DeviceId) -> Result<Vec<u8>, ToolError> {
+        self.screenshot(device)
+    }
     /// Optional liveness probe used by the engine heartbeat. The default
     /// (test/fake backends) is always healthy; MaaCoreBackend maps it to
     /// `AsstConnected`.

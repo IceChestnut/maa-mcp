@@ -1217,14 +1217,36 @@ impl Server {
     }
 
     fn admin_device_screenshot(&self, device_id: &str) -> HttpResponse {
+        let device = DeviceId::new(device_id);
+        let is_busy = self
+            .engine()
+            .device_status(&device)
+            .is_ok_and(|s| s.active_job.is_some());
+        if is_busy {
+            return match self.engine().cached_screenshot(&device) {
+                Ok(bytes) => HttpResponse {
+                    status: 200,
+                    headers: vec![
+                        ("Content-Type".into(), "image/png".into()),
+                        ("X-Screenshot-Mode".into(), "cached".into()),
+                    ],
+                    body: bytes,
+                },
+                Err(error @ ToolError::DeviceNotFound(_)) => tool_error_http(404, &error),
+                Err(error @ ToolError::NotConnected(_)) => tool_error_http(409, &error),
+                Err(error) => tool_error_http(500, &error),
+            };
+        }
         let device_lock = self.device_op_lock(device_id);
         let _guard = device_lock.lock().unwrap();
         self.maybe_auto_connect_locked(device_id);
-        let device = DeviceId::new(device_id);
         match self.engine().screenshot(&device) {
             Ok(bytes) => HttpResponse {
                 status: 200,
-                headers: vec![("Content-Type".into(), "image/png".into())],
+                headers: vec![
+                    ("Content-Type".into(), "image/png".into()),
+                    ("X-Screenshot-Mode".into(), "live".into()),
+                ],
                 body: bytes,
             },
             Err(error @ ToolError::DeviceNotFound(_)) => tool_error_http(404, &error),
