@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use maa_mcp::config::{
+    AUDIT_LOG_NAME, INSTANCE_LOCK_NAME, USER_DIR_NAME, config_file_path, discover_installed_core,
+    load_file_config,
+};
 use maa_mcp::installer::{DEFAULT_CHANNEL, DEFAULT_MANIFEST_BASE, manifest_url, parse_manifest};
 use maa_mcp::tool::{
     Engine, EngineConfig, FakeBackend, MaaCoreBackend, MaaCoreConfig, MaaCoreDeviceConfig,
@@ -18,7 +22,8 @@ use maa_mcp::{
 };
 
 struct Options {
-    listen: String,
+    config_dir: Option<PathBuf>,
+    listen: Option<String>,
     devices: Vec<String>,
     tokens: Vec<AccessToken>,
     admin_token: Option<String>,
@@ -27,7 +32,7 @@ struct Options {
     origins: Vec<String>,
     audit_log: Option<PathBuf>,
     instance_lock: Option<PathBuf>,
-    delay_ms: u64,
+    delay_ms: Option<u64>,
     playcover: Vec<(String, PlayCoverLaunchConfig)>,
     core_library: Option<PathBuf>,
     core_resource: Option<PathBuf>,
@@ -35,18 +40,21 @@ struct Options {
 }
 
 fn usage() -> &'static str {
-    "usage: maa-mcp [--listen ADDR] [--device ID]... [--token TOKEN]... [--readonly-token TOKEN]...\n\
-                    \x20             [--origin ORIGIN]... [--audit-log PATH] [--instance-lock PATH]\n\
+    "usage: maa-mcp [--config-dir PATH] [--listen ADDR] [--device ID]...\n\
+                    \x20             [--token TOKEN]... [--readonly-token TOKEN]... [--origin ORIGIN]...\n\
                     \x20             [--admin-token TOKEN] [--admin-write-token TOKEN] [--allow-cidr CIDR]...\n\
+                    \x20             [--audit-log PATH] [--instance-lock PATH]\n\
                     \x20             [--playcover DEVICE=BUNDLE_ID@ADDRESS]... [--delay-ms N]\n\
                     \x20             [--maa-core-library PATH] [--maa-core-resource PATH] [--maa-core-user-dir PATH]\n\
-                    \x20             maa-mcp install|update|verify|status [--root PATH] [--channel CHANNEL] ...\n\
-     Defaults: --listen 127.0.0.1:8765 --device emu-1. Uses FakeBackend unless the two --maa-core-* paths are given."
+                    \x20             maa-mcp install|update|verify|status [--config-dir|--root PATH] [--channel CHANNEL] ...\n\
+     Defaults: --config-dir $MAA_MCP_HOME or ~/.maa-mcp (loads config.json, auto-discovers installed MaaCore, writes audit.jsonl & instance.lock).\n\
+     CLI flags override config.json. Uses FakeBackend if no MaaCore is configured or installed."
 }
 
 fn parse_args() -> Result<Options, String> {
     let mut options = Options {
-        listen: DEFAULT_BIND.into(),
+        config_dir: None,
+        listen: None,
         devices: Vec::new(),
         tokens: Vec::new(),
         admin_token: None,
@@ -55,7 +63,7 @@ fn parse_args() -> Result<Options, String> {
         origins: Vec::new(),
         audit_log: None,
         instance_lock: None,
-        delay_ms: 0,
+        delay_ms: None,
         playcover: Vec::new(),
         core_library: None,
         core_resource: None,
@@ -68,7 +76,8 @@ fn parse_args() -> Result<Options, String> {
                 .ok_or_else(|| format!("missing value for {name}"))
         };
         match arg.as_str() {
-            "--listen" => options.listen = value("--listen")?,
+            "--config-dir" => options.config_dir = Some(PathBuf::from(value("--config-dir")?)),
+            "--listen" => options.listen = Some(value("--listen")?),
             "--device" => options.devices.push(value("--device")?),
             "--token" => options
                 .tokens
@@ -92,9 +101,11 @@ fn parse_args() -> Result<Options, String> {
                 options.instance_lock = Some(PathBuf::from(value("--instance-lock")?))
             }
             "--delay-ms" => {
-                options.delay_ms = value("--delay-ms")?
-                    .parse()
-                    .map_err(|_| "--delay-ms must be a number".to_string())?
+                options.delay_ms = Some(
+                    value("--delay-ms")?
+                        .parse()
+                        .map_err(|_| "--delay-ms must be a number".to_string())?,
+                )
             }
             "--playcover" => {
                 let raw = value("--playcover")?;
@@ -121,14 +132,6 @@ fn parse_args() -> Result<Options, String> {
             "--allow-copilot" => {}
             "--help" | "-h" => return Err(usage().into()),
             other => return Err(format!("unknown argument {other}\n{}", usage())),
-        }
-    }
-    if options.devices.is_empty() && options.playcover.is_empty() {
-        options.devices.push("emu-1".into());
-    }
-    for (device, _) in &options.playcover {
-        if !options.devices.contains(device) {
-            options.devices.push(device.clone());
         }
     }
     Ok(options)
@@ -176,7 +179,9 @@ fn run_install_command(command: &str, args: &[String]) -> Result<(), Box<dyn std
                 .ok_or_else(|| format!("missing value for {name}"))
         };
         match arg.as_str() {
-            "--root" => root = PathBuf::from(value("--root").map_err(|e| e.to_string())?),
+            "--root" | "--config-dir" => {
+                root = PathBuf::from(value(arg.as_str()).map_err(|e| e.to_string())?)
+            }
             "--channel" => channel = value("--channel").map_err(|e| e.to_string())?,
             "--version" => version = Some(value("--version").map_err(|e| e.to_string())?),
             "--manifest-base" => {
@@ -269,76 +274,178 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
-    let _lock = match &options.instance_lock {
-        Some(path) => match acquire_instance_lock(path) {
-            Ok(lock) => Some(lock),
-            Err(error) => {
-                eprintln!(
-                    "maa-mcp: instance lock {} unavailable: {error}",
-                    path.display()
-                );
-                std::process::exit(1);
-            }
-        },
-        None => None,
+    let config_dir = options.config_dir.unwrap_or_else(default_install_root);
+    let config_file = config_file_path(&config_dir);
+    let file_cfg = load_file_config(&config_file)?.unwrap_or_default();
+
+    let listen = options
+        .listen
+        .or(file_cfg.listen)
+        .unwrap_or_else(|| DEFAULT_BIND.into());
+    let mut tokens = options.tokens;
+    if tokens.is_empty() {
+        for tok in file_cfg.tokens.unwrap_or_default() {
+            tokens.push(AccessToken::new(tok, false));
+        }
+        for tok in file_cfg.readonly_tokens.unwrap_or_default() {
+            tokens.push(AccessToken::new(tok, true));
+        }
+    }
+    let admin_token = options.admin_token.or(file_cfg.admin_token);
+    let admin_write_token = options.admin_write_token.or(file_cfg.admin_write_token);
+    let mut allowed_cidrs = options.allowed_cidrs;
+    if allowed_cidrs.is_empty() {
+        for raw in file_cfg.allowed_cidrs.unwrap_or_default() {
+            allowed_cidrs.push(maa_mcp::server::parse_ipv4_cidr(&raw)?);
+        }
+    }
+    let allowed_origins = if !options.origins.is_empty() {
+        options.origins
+    } else {
+        file_cfg.allowed_origins.unwrap_or_default()
+    };
+    let audit_log = options
+        .audit_log
+        .or(file_cfg.audit_log)
+        .unwrap_or_else(|| config_dir.join(AUDIT_LOG_NAME));
+    let instance_lock = options
+        .instance_lock
+        .or(file_cfg.instance_lock)
+        .unwrap_or_else(|| config_dir.join(INSTANCE_LOCK_NAME));
+    let delay_ms = options.delay_ms.or(file_cfg.delay_ms).unwrap_or(0);
+
+    let mut playcover_map = std::collections::BTreeMap::new();
+    if let Some(entries) = file_cfg.playcover {
+        for (device, entry) in entries {
+            playcover_map.insert(device, entry.to_launch_config());
+        }
+    }
+    for (device, launch) in options.playcover {
+        playcover_map.insert(device, launch);
+    }
+
+    let mut devices = if !options.devices.is_empty() {
+        options.devices
+    } else {
+        file_cfg.devices.unwrap_or_default()
+    };
+    for device in playcover_map.keys() {
+        if !devices.contains(device) {
+            devices.push(device.clone());
+        }
+    }
+    if devices.is_empty() {
+        devices.push("emu-1".into());
+    }
+
+    let explicit_lib = options.core_library.or(file_cfg.maa_core_library);
+    let explicit_res = options.core_resource.or(file_cfg.maa_core_resource);
+    let mut auto_discovered = false;
+    let resolved_core = match (explicit_lib, explicit_res) {
+        (Some(lib), Some(res)) => Some((lib, res)),
+        (Some(_), None) | (None, Some(_)) => {
+            return Err("--maa-core-library and --maa-core-resource must be given together".into());
+        }
+        (None, None) => {
+            let found = discover_installed_core(&config_dir);
+            auto_discovered = found.is_some();
+            found
+        }
+    };
+    let core_user_dir = options
+        .core_user_dir
+        .or(file_cfg.maa_core_user_dir)
+        .or_else(|| resolved_core.is_some().then(|| config_dir.join(USER_DIR_NAME)));
+
+    if let Some(parent) = instance_lock.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _lock = match acquire_instance_lock(&instance_lock) {
+        Ok(lock) => Some(lock),
+        Err(error) => {
+            eprintln!(
+                "maa-mcp: instance lock {} unavailable: {error}",
+                instance_lock.display()
+            );
+            std::process::exit(1);
+        }
     };
 
     let mut pending_core: Option<MaaCoreConfig> = None;
-    let engine =
-        if let (Some(library), Some(resource)) = (&options.core_library, &options.core_resource) {
-            let profiles = options
-                .devices
-                .iter()
-                .map(
-                    |id| match options.playcover.iter().find(|(device, _)| device == id) {
-                        Some((_, launch)) => {
-                            MaaCoreDeviceConfig::playcover(id.clone(), launch.address.clone())
-                        }
-                        None => MaaCoreDeviceConfig::new(id.clone(), "emulator-5554"),
-                    },
-                )
-                .collect();
-            let mut core = MaaCoreConfig::new(library.clone(), resource.clone(), profiles);
-            core.user_dir = options.core_user_dir.clone();
-            core.resource_version = maa_mcp::installer::read_resource_version(resource);
-            pending_core = Some(core);
-            // Answer initialize while the native library and resources load.
-            let devices: Vec<&str> = options.devices.iter().map(String::as_str).collect();
-            Engine::new(Arc::new(FakeBackend::new(&devices)))?
-        } else if options.core_library.is_some() || options.core_resource.is_some() {
-            return Err("--maa-core-library and --maa-core-resource must be given together".into());
-        } else {
-            let devices: Vec<&str> = options.devices.iter().map(String::as_str).collect();
-            let backend =
-                FakeBackend::new(&devices).with_delay(Duration::from_millis(options.delay_ms));
-            Engine::new(Arc::new(backend))?
-        };
+    let engine = if let Some((library, resource)) = &resolved_core {
+        let profiles = devices
+            .iter()
+            .map(|id| match playcover_map.get(id) {
+                Some(launch) => MaaCoreDeviceConfig::playcover(id.clone(), launch.address.clone()),
+                None => MaaCoreDeviceConfig::new(id.clone(), "emulator-5554"),
+            })
+            .collect();
+        let mut core = MaaCoreConfig::new(library.clone(), resource.clone(), profiles);
+        core.user_dir = core_user_dir.clone();
+        core.resource_version = maa_mcp::installer::read_resource_version(resource);
+        pending_core = Some(core);
+        // Answer initialize while the native library and resources load.
+        let device_refs: Vec<&str> = devices.iter().map(String::as_str).collect();
+        Engine::new(Arc::new(FakeBackend::new(&device_refs)))?
+    } else {
+        let device_refs: Vec<&str> = devices.iter().map(String::as_str).collect();
+        let backend =
+            FakeBackend::new(&device_refs).with_delay(Duration::from_millis(delay_ms));
+        Engine::new(Arc::new(backend))?
+    };
+
+    let defaults = ServerConfig::default();
     let mut config = ServerConfig {
-        tokens: options.tokens,
-        admin_token: options.admin_token,
-        admin_write_token: options.admin_write_token,
-        allowed_cidrs: options.allowed_cidrs,
-        allowed_origins: options.origins,
-        audit_log: options.audit_log,
-        maacore_log: options
-            .core_user_dir
+        tokens,
+        admin_token,
+        admin_write_token,
+        allowed_cidrs,
+        allowed_origins,
+        max_body_bytes: file_cfg.max_body_bytes.unwrap_or(defaults.max_body_bytes),
+        default_wait_job_ms: file_cfg
+            .default_wait_job_ms
+            .unwrap_or(defaults.default_wait_job_ms),
+        max_wait_job_ms: file_cfg.max_wait_job_ms.unwrap_or(defaults.max_wait_job_ms),
+        download_proxy: file_cfg.download_proxy,
+        update_channel: file_cfg
+            .update_channel
+            .unwrap_or_else(|| DEFAULT_CHANNEL.into()),
+        enforce_no_stone: file_cfg
+            .enforce_no_stone
+            .unwrap_or(defaults.enforce_no_stone),
+        audit_log: Some(audit_log),
+        maacore_log: core_user_dir
             .as_ref()
             .map(|dir| dir.join("debug").join("asst.log")),
-        install_root: Some(default_install_root()),
+        install_root: Some(config_dir.clone()),
+        config_file: Some(config_file),
         ..ServerConfig::default()
     };
-    for (device, launch) in options.playcover {
+    for (device, launch) in playcover_map {
         config.playcover_launchers.insert(device, launch);
     }
     let server = Server::new(engine, config);
     server.log(
         "info",
-        format!("maa-mcp starting on http://{}/mcp", options.listen),
+        format!(
+            "maa-mcp starting on http://{listen}/mcp (config-dir={})",
+            config_dir.display()
+        ),
     );
+    if auto_discovered
+        && let Some((lib, _)) = &resolved_core
+    {
+        server.log(
+            "info",
+            format!("auto-discovered MaaCore from {}", lib.display()),
+        );
+    }
     if pending_core.is_some() {
         server.set_loading_state("loading");
     }
-    let listener = TcpListener::bind(&options.listen)?;
+    let listener = TcpListener::bind(&listen)?;
     if let Some(core) = pending_core {
         let loading_server = server.clone();
         std::thread::spawn(move || match MaaCoreBackend::load(core) {
@@ -369,7 +476,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
-    eprintln!("maa-mcp listening on http://{}/mcp", options.listen);
+    eprintln!("maa-mcp listening on http://{listen}/mcp");
     if server.config().tokens.is_empty() {
         eprintln!("maa-mcp: warning: no bearer token configured; authentication is disabled");
     }

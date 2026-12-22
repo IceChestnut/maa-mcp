@@ -67,6 +67,10 @@ pub struct ServerConfig {
     pub maacore_log: Option<PathBuf>,
     /// Optional server-side install root (contains `install.json`) for `/admin/install`.
     pub install_root: Option<PathBuf>,
+    /// Optional path to `config.json`. When set, hot-reloadable changes made
+    /// through `/admin/config` and runtime PlayCover device edits are written
+    /// back atomically while preserving unrelated keys.
+    pub config_file: Option<PathBuf>,
     /// Maximum number of entries retained in the in-memory daemon log ring buffer.
     pub max_daemon_logs: usize,
     /// Per-device PlayCover launch configuration (server-side only).
@@ -84,6 +88,9 @@ pub struct ServerConfig {
     /// Optional explicit proxy URL for MaaCore manifest/asset downloads
     /// (e.g. `http://127.0.0.1:7890`). Falls back to env vars when unset.
     pub download_proxy: Option<String>,
+    /// Official MaaCore release channel used by `/admin/install/check` and
+    /// `/admin/install/update` (`stable`, `beta`, or `alpha`).
+    pub update_channel: String,
     /// When `true` (default), `Fight` and `Copilot`-family tasks force `stone = 0`
     /// and reject any non-zero `stone`. Hot-reloadable via `PATCH /admin/config`.
     pub enforce_no_stone: bool,
@@ -100,12 +107,14 @@ impl Default for ServerConfig {
             audit_log: None,
             maacore_log: None,
             install_root: None,
+            config_file: None,
             max_daemon_logs: 500,
             playcover_launchers: HashMap::new(),
             admin_token: None,
             admin_write_token: None,
             allowed_cidrs: Vec::new(),
             download_proxy: None,
+            update_channel: DEFAULT_CHANNEL.into(),
             enforce_no_stone: true,
         }
     }
@@ -156,8 +165,17 @@ struct RuntimeConfig {
     default_wait_job_ms: u64,
     max_wait_job_ms: u64,
     download_proxy: Option<String>,
+    update_channel: String,
     playcover_launchers: HashMap<String, PlayCoverLaunchConfig>,
     enforce_no_stone: bool,
+}
+
+fn validate_update_channel(raw: &str) -> Result<String, &'static str> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "stable" | "beta" | "alpha" => Ok(normalized),
+        _ => Err("update_channel must be one of: stable, beta, alpha"),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -347,6 +365,8 @@ impl Server {
             default_wait_job_ms: config.default_wait_job_ms,
             max_wait_job_ms: config.max_wait_job_ms,
             download_proxy: config.download_proxy.clone(),
+            update_channel: validate_update_channel(&config.update_channel)
+                .unwrap_or_else(|_| DEFAULT_CHANNEL.into()),
             playcover_launchers: config.playcover_launchers.clone(),
             enforce_no_stone: config.enforce_no_stone,
         };
@@ -498,7 +518,7 @@ impl Server {
             "/admin/logs/maacore" => self.admin_maacore_log(&params),
             "/admin/logs/daemon" => self.admin_daemon_log(&params),
             "/admin/install" => self.admin_install(),
-            "/admin/install/check" => self.admin_install_check(),
+            "/admin/install/check" => self.admin_install_check(query),
             "/admin/config" => self.admin_config(),
             _ => {
                 if let Some(rest) = route.strip_prefix("/admin/devices/")
@@ -775,15 +795,15 @@ impl Server {
         };
         if let Some(addr) = address {
             let bundle = bundle_id.unwrap_or("com.hypergryph.arknights");
-            self.inner
-                .runtime
-                .lock()
-                .unwrap()
-                .playcover_launchers
-                .insert(
+            let snapshot = {
+                let mut runtime = self.inner.runtime.lock().unwrap();
+                runtime.playcover_launchers.insert(
                     device_id.to_owned(),
                     PlayCoverLaunchConfig::new(bundle, addr),
                 );
+                runtime.clone()
+            };
+            self.persist_runtime_config(&snapshot);
         }
         self.log("info", format!("admin added device {device_id}"));
         let val = serde_json::to_value(&status).unwrap();
@@ -799,12 +819,14 @@ impl Server {
         let id = DeviceId::new(device_id);
         match self.engine().remove_device(&id) {
             Ok(()) => {
-                self.inner
-                    .runtime
-                    .lock()
-                    .unwrap()
-                    .playcover_launchers
-                    .remove(device_id);
+                let snapshot = {
+                    let mut runtime = self.inner.runtime.lock().unwrap();
+                    let removed = runtime.playcover_launchers.remove(device_id).is_some();
+                    removed.then(|| runtime.clone())
+                };
+                if let Some(snapshot) = snapshot {
+                    self.persist_runtime_config(&snapshot);
+                }
                 self.log("info", format!("admin removed device {device_id}"));
                 let val = json!({ "device_id": device_id, "removed": true });
                 self.publish_event("device.updated", val.clone());
@@ -876,7 +898,7 @@ impl Server {
         }
     }
 
-    fn admin_install_check(&self) -> HttpResponse {
+    fn admin_install_check(&self, query: &str) -> HttpResponse {
         let Some(root) = &self.inner.config.install_root else {
             return admin_error(
                 409,
@@ -884,10 +906,21 @@ impl Server {
                 "install_root is not configured",
             );
         };
+        let (proxy, configured_channel) = {
+            let rt = self.inner.runtime.lock().unwrap();
+            (rt.download_proxy.clone(), rt.update_channel.clone())
+        };
+        let params = parse_query(query);
+        let channel = match params.get("channel") {
+            Some(raw) if !raw.trim().is_empty() => match validate_update_channel(raw) {
+                Ok(ch) => ch,
+                Err(msg) => return admin_error(400, "INVALID_PARAMS", msg),
+            },
+            _ => configured_channel,
+        };
         let paths = InstallPaths::new(root.clone());
         let current = paths.read_record().ok().map(|r| r.version);
-        let url = manifest_url(DEFAULT_MANIFEST_BASE, DEFAULT_CHANNEL);
-        let proxy = self.inner.runtime.lock().unwrap().download_proxy.clone();
+        let url = manifest_url(DEFAULT_MANIFEST_BASE, &channel);
         let client = match UreqClient::with_proxy(proxy.as_deref()) {
             Ok(client) => client,
             Err(error) => return admin_error(400, "INVALID_PROXY", &error),
@@ -910,7 +943,7 @@ impl Server {
         HttpResponse::json(
             200,
             json!({
-                "channel": DEFAULT_CHANNEL,
+                "channel": channel,
                 "current_version": current,
                 "latest_version": latest,
                 "update_available": update_available,
@@ -928,8 +961,11 @@ impl Server {
             );
         };
         let paths = InstallPaths::new(root.clone());
-        let url = manifest_url(DEFAULT_MANIFEST_BASE, DEFAULT_CHANNEL);
-        let proxy = self.inner.runtime.lock().unwrap().download_proxy.clone();
+        let (proxy, channel) = {
+            let rt = self.inner.runtime.lock().unwrap();
+            (rt.download_proxy.clone(), rt.update_channel.clone())
+        };
+        let url = manifest_url(DEFAULT_MANIFEST_BASE, &channel);
         let client = match UreqClient::with_proxy(proxy.as_deref()) {
             Ok(client) => client,
             Err(error) => return admin_error(400, "INVALID_PROXY", &error),
@@ -946,7 +982,7 @@ impl Server {
                 return admin_error(502, "MANIFEST_PARSE_FAILED", &error);
             }
         };
-        match install_manifest(&paths, &client, &manifest, DEFAULT_CHANNEL, true) {
+        match install_manifest(&paths, &client, &manifest, &channel, true) {
             Ok(record) => {
                 self.log(
                     "info",
@@ -955,6 +991,7 @@ impl Server {
                 HttpResponse::json(
                     200,
                     json!({
+                        "channel": channel,
                         "installed_version": record.version,
                         "restart_required": true,
                     }),
@@ -1051,6 +1088,19 @@ impl Server {
                         );
                     }
                 },
+                "update_channel" => match val.as_str() {
+                    Some(raw) => match validate_update_channel(raw) {
+                        Ok(ch) => updated.update_channel = ch,
+                        Err(msg) => return admin_error(400, "INVALID_PARAMS", msg),
+                    },
+                    None => {
+                        return admin_error(
+                            400,
+                            "INVALID_PARAMS",
+                            "update_channel must be a string",
+                        );
+                    }
+                },
                 "enforce_no_stone" => match val.as_bool() {
                     Some(enabled) => updated.enforce_no_stone = enabled,
                     None => {
@@ -1080,6 +1130,7 @@ impl Server {
         *runtime = updated;
         let snapshot = runtime.clone();
         drop(runtime);
+        let persisted = self.persist_runtime_config(&snapshot);
         self.log("info", "admin updated hot-reloadable config");
         HttpResponse::json(
             200,
@@ -1088,8 +1139,46 @@ impl Server {
                 "max_body_bytes": snapshot.max_body_bytes,
                 "default_wait_job_ms": snapshot.default_wait_job_ms,
                 "max_wait_job_ms": snapshot.max_wait_job_ms,
+                "download_proxy": snapshot.download_proxy,
+                "update_channel": snapshot.update_channel,
+                "enforce_no_stone": snapshot.enforce_no_stone,
+                "persisted": persisted,
             }),
         )
+    }
+
+    fn persist_runtime_config(&self, snapshot: &RuntimeConfig) -> bool {
+        let Some(path) = self.inner.config.config_file.as_deref() else {
+            return false;
+        };
+        let mut file_cfg = match crate::config::load_file_config(path) {
+            Ok(Some(existing)) => existing,
+            Ok(None) => crate::config::FileConfig::default(),
+            Err(err) => {
+                self.log("warn", format!("cannot load config for write-back: {err}"));
+                return false;
+            }
+        };
+        file_cfg.allowed_origins = Some(snapshot.allowed_origins.clone());
+        file_cfg.max_body_bytes = Some(snapshot.max_body_bytes);
+        file_cfg.default_wait_job_ms = Some(snapshot.default_wait_job_ms);
+        file_cfg.max_wait_job_ms = Some(snapshot.max_wait_job_ms);
+        file_cfg.download_proxy = snapshot.download_proxy.clone();
+        file_cfg.update_channel = Some(snapshot.update_channel.clone());
+        file_cfg.enforce_no_stone = Some(snapshot.enforce_no_stone);
+        let playcover = snapshot
+            .playcover_launchers
+            .iter()
+            .map(|(k, v)| (k.clone(), crate::config::PlayCoverConfigEntry::from(v)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        file_cfg.playcover = (!playcover.is_empty()).then_some(playcover);
+        match crate::config::save_file_config(path, &file_cfg) {
+            Ok(()) => true,
+            Err(err) => {
+                self.log("warn", format!("failed to persist config.json: {err}"));
+                false
+            }
+        }
     }
 
     fn admin_overview(&self) -> HttpResponse {
@@ -1548,6 +1637,7 @@ impl Server {
                     "audit_log_configured": cfg.audit_log.is_some(),
                     "maacore_log_configured": cfg.maacore_log.is_some(),
                     "install_root_configured": cfg.install_root.is_some(),
+                    "config_file_configured": cfg.config_file.is_some(),
                 },
                 "hot_reloadable": {
                     "allowed_origins": rt.allowed_origins,
@@ -1555,6 +1645,7 @@ impl Server {
                     "default_wait_job_ms": rt.default_wait_job_ms,
                     "max_wait_job_ms": rt.max_wait_job_ms,
                     "download_proxy": rt.download_proxy,
+                    "update_channel": rt.update_channel,
                     "playcover_launchers": playcover_devices,
                     "enforce_no_stone": rt.enforce_no_stone,
                 },

@@ -58,6 +58,11 @@
       <h2>
         <span>资源安装状态</span>
         <span class="row">
+          <select id="channelSelect" onchange="saveChannel()" title="更新频道（MAA 官方无 dev，预览版为 alpha）">
+            <option value="stable">stable</option>
+            <option value="beta">beta</option>
+            <option value="alpha">alpha</option>
+          </select>
           <button onclick="checkUpdate()">检查更新</button>
           <button class="primary" onclick="doUpdate()">更新</button>
           <button onclick="restartDaemon()">重启应用</button>
@@ -314,24 +319,42 @@ async function saveProxy() {
   }
 }
 
-async function checkUpdate() {
-  $('installMsg').textContent = '检查更新中…';
+async function saveChannel() {
+  const ch = $('channelSelect').value;
+  $('installMsg').textContent = `切换更新频道为 ${ch}…`;
   try {
-    const d = await api('/admin/install/check');
+    await api('/admin/config', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ update_channel: ch }),
+    });
+    $('installMsg').textContent = `已切换更新频道：${ch}`;
+    refreshAll();
+  } catch (e) {
+    $('installMsg').textContent = '切换频道失败：' + e.message;
+  }
+}
+
+async function checkUpdate() {
+  const ch = $('channelSelect').value;
+  $('installMsg').textContent = `检查 ${ch} 更新中…`;
+  try {
+    const d = await api('/admin/install/check?channel=' + encodeURIComponent(ch));
     $('installMsg').textContent = d.update_available
-      ? `发现新版本：${d.current_version || '未知'} → ${d.latest_version}`
-      : `已是最新：${d.current_version || d.latest_version}`;
+      ? `[${d.channel}] 发现新版本：${d.current_version || '未安装'} → ${d.latest_version}`
+      : `[${d.channel}] 已是最新：${d.current_version || d.latest_version}`;
   } catch (e) {
     $('installMsg').textContent = '检查失败：' + e.message;
   }
 }
 
 async function doUpdate() {
-  if (!confirm('确认下载并安装最新 MaaCore 资源？完成后需重启服务生效。')) return;
-  $('installMsg').textContent = '正在下载并安装更新…';
+  const ch = $('channelSelect').value;
+  if (!confirm(`确认从 [${ch}] 频道下载并安装最新 MaaCore（含资源）？完成后需重启服务生效。`)) return;
+  $('installMsg').textContent = `正在从 [${ch}] 下载并安装更新…`;
   try {
     const d = await api('/admin/install/update', { method: 'POST' });
-    $('installMsg').textContent = `已安装 ${d.installed_version}（原 ${d.previous_version || '-'}），请点击「重启应用」生效`;
+    $('installMsg').textContent = `已从 [${d.channel || ch}] 安装 ${d.installed_version}，请点击「重启应用」生效`;
     refreshAll();
   } catch (e) {
     $('installMsg').textContent = '更新失败：' + e.message;
@@ -387,18 +410,39 @@ async function onShotClick(event) {
   }
 }
 
+async function cancelJob(ev, jobId) {
+  ev.stopPropagation();
+  if (!confirm(`确认中止任务 ${jobId}？`)) return;
+  try {
+    setStatus(`正在中止 ${jobId}…`, 'warn');
+    const d = await api('/admin/jobs/' + encodeURIComponent(jobId) + '/cancel', { method: 'POST' });
+    const done = d.state === 'cancelled' || d.state === 'succeeded' || d.state === 'failed' || d.state === 'unknown';
+    setStatus(
+      done ? `任务 ${jobId} 已结束：${d.state}` : `已发送中止请求：${jobId}（当前状态：${d.state}）`,
+      done ? 'ok' : 'warn'
+    );
+    await refreshAll();
+  } catch (e) {
+    setStatus('中止失败：' + e.message, 'err');
+  }
+}
+
 async function refreshJobs() {
   const st = $('jobState').value;
   const q = st ? '?limit=30&state=' + encodeURIComponent(st) : '?limit=30';
   const d = await api('/admin/jobs' + q);
-  $('jobs').innerHTML = d.jobs.length ? `<table><tr><th>Job</th><th>设备</th><th>状态</th><th>任务</th><th>耗时</th></tr>${
-    d.jobs.map(j => `<tr class="clickable" onclick="loadEvents('${esc(j.job_id)}')">
+  $('jobs').innerHTML = d.jobs.length ? `<table><tr><th>Job</th><th>设备</th><th>状态</th><th>任务</th><th>耗时</th><th>操作</th></tr>${
+    d.jobs.map(j => {
+      const active = j.state === 'queued' || j.state === 'running';
+      return `<tr class="clickable" onclick="loadEvents('${esc(j.job_id)}')">
       <td>${esc(j.job_id)}</td>
       <td>${esc(j.device_id)}</td>
       <td>${esc(j.state)}</td>
       <td>${esc((j.tasks||[]).map(t => t.type+':'+t.state).join(', '))}</td>
       <td>${j.elapsed_ms != null ? Math.round(j.elapsed_ms/1000)+'s' : '-'}</td>
-    </tr>`).join('')
+      <td class="actions"><button ${active ? '' : 'disabled'} onclick="cancelJob(event, '${esc(j.job_id)}')">中止</button></td>
+    </tr>`;
+    }).join('')
   }</table>` : '<div class="muted">暂无任务</div>';
 }
 
@@ -445,6 +489,9 @@ async function refreshAll() {
         $('config').textContent = JSON.stringify(d, null, 2);
         if (document.activeElement !== $('proxyInput')) {
           $('proxyInput').value = d?.hot_reloadable?.download_proxy || '';
+        }
+        if (document.activeElement !== $('channelSelect')) {
+          $('channelSelect').value = d?.hot_reloadable?.update_channel || 'stable';
         }
       }),
       api('/admin/logs/maacore?lines=120').then(d => $('maacoreLog').textContent = d.exists ? d.lines.join('\n') : (d.configured ? '(日志文件尚未生成)' : '(未配置 --maa-core-user-dir)')),

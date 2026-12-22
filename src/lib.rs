@@ -4,6 +4,7 @@
 //! [`tool`]; the remaining modules expose them over the MCP Streamable HTTP
 //! transport on `POST /mcp` and the `/admin/*` console.
 
+pub mod config;
 pub mod installer;
 pub mod launcher;
 pub mod protocol;

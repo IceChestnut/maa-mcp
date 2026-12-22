@@ -479,6 +479,7 @@ fn admin_html_panel_is_served_at_admin_root() {
         let text = String::from_utf8(resp.body).unwrap();
         assert!(text.contains("MAA MCP 控制台"));
         assert!(text.contains("/admin/overview"));
+        assert!(text.contains("cancelJob("));
     }
     assert_eq!(req(&server, "POST", "/admin/", &[]).status, 405);
 }
@@ -652,4 +653,151 @@ fn sse_events_stream_pushes_updates_and_replays_last_event_id() {
     }
     assert!(replayed.contains("event: device.updated"));
     assert!(replayed.contains("emu-2"));
+}
+
+#[test]
+fn admin_patch_config_and_device_edits_persist_to_config_json() {
+    use maa_mcp::config::{FileConfig, config_file_path, load_file_config, save_file_config};
+
+    let dir = std::env::temp_dir().join(format!(
+        "maa-mcp-config-persist-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cfg_path = config_file_path(&dir);
+    let initial = FileConfig {
+        listen: Some("0.0.0.0:9000".into()),
+        admin_token: Some("keep-secret".into()),
+        maa_core_library: Some(dir.join("libMaaCore.dylib")),
+        ..FileConfig::default()
+    };
+    save_file_config(&cfg_path, &initial).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let server = make_server(ServerConfig {
+        config_file: Some(cfg_path.clone()),
+        ..ServerConfig::default()
+    });
+
+    let cfg_resp = body_json(&req(&server, "GET", "/admin/config", &[]));
+    assert_eq!(cfg_resp["restart_required"]["config_file_configured"], true);
+
+    let patched = server.handle(&HttpRequest {
+        method: "PATCH".into(),
+        path: "/admin/config".into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: json!({
+            "default_wait_job_ms": 15000,
+            "max_wait_job_ms": 90000,
+            "download_proxy": "http://127.0.0.1:7890",
+            "update_channel": "beta",
+            "enforce_no_stone": false
+        })
+        .to_string()
+        .into_bytes(),
+    });
+    assert_eq!(patched.status, 200);
+    assert_eq!(body_json(&patched)["persisted"], true);
+
+    let added = server.handle(&HttpRequest {
+        method: "POST".into(),
+        path: "/admin/devices".into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: json!({
+            "device_id": "pc-2",
+            "address": "127.0.0.1:1718",
+            "bundle_id": "com.hypergryph.arknights"
+        })
+        .to_string()
+        .into_bytes(),
+    });
+    assert_eq!(added.status, 201);
+
+    let saved = load_file_config(&cfg_path).unwrap().unwrap();
+    // Startup keys are preserved verbatim.
+    assert_eq!(saved.listen.as_deref(), Some("0.0.0.0:9000"));
+    assert_eq!(saved.admin_token.as_deref(), Some("keep-secret"));
+    assert_eq!(
+        saved.maa_core_library.as_deref(),
+        Some(dir.join("libMaaCore.dylib").as_path())
+    );
+    // Hot-reloadable keys and PlayCover entries are written back.
+    assert_eq!(saved.default_wait_job_ms, Some(15000));
+    assert_eq!(saved.max_wait_job_ms, Some(90000));
+    assert_eq!(
+        saved.download_proxy.as_deref(),
+        Some("http://127.0.0.1:7890")
+    );
+    assert_eq!(saved.update_channel.as_deref(), Some("beta"));
+    assert_eq!(saved.enforce_no_stone, Some(false));
+
+    let bad_ch = server.handle(&HttpRequest {
+        method: "PATCH".into(),
+        path: "/admin/config".into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: json!({ "update_channel": "dev" }).to_string().into_bytes(),
+    });
+    assert_eq!(bad_ch.status, 400);
+    let pc = saved.playcover.as_ref().unwrap().get("pc-2").unwrap();
+    assert_eq!(pc.address, "127.0.0.1:1718");
+
+    // Removing the device updates persisted playcover map.
+    let removed = req(&server, "DELETE", "/admin/devices/pc-2", &[]);
+    assert_eq!(removed.status, 200);
+    let saved_after = load_file_config(&cfg_path).unwrap().unwrap();
+    assert!(
+        saved_after
+            .playcover
+            .as_ref()
+            .is_none_or(|map| !map.contains_key("pc-2"))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn discover_installed_core_finds_lib_and_resource_from_install_json() {
+    use maa_mcp::InstallPaths;
+    use maa_mcp::config::discover_installed_core;
+
+    let dir = std::env::temp_dir().join(format!(
+        "maa-mcp-discover-core-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let paths = InstallPaths::new(&dir);
+    let lib_dir = paths.version_lib_dir("v1.2.3");
+    let res_dir = paths.version_resource_dir("v1.2.3");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    std::fs::create_dir_all(&res_dir).unwrap();
+    let lib_path = lib_dir.join("libMaaCore.dylib");
+    std::fs::write(&lib_path, b"stub").unwrap();
+    std::fs::write(
+        paths.install_json(),
+        serde_json::to_vec(&json!({
+            "version": "v1.2.3",
+            "channel": "beta",
+            "installed_at_ms": 1,
+            "source": "test",
+            "include_resource": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (found_lib, found_res) = discover_installed_core(&dir).expect("should discover core");
+    assert_eq!(found_lib, lib_path);
+    assert_eq!(found_res, res_dir);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
