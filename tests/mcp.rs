@@ -695,6 +695,93 @@ fn stop_game_stops_running_playcover_and_reports_already_stopped() {
 }
 
 #[test]
+fn submit_job_resolves_maa_copilot_uri_and_caches_locally() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = json!({
+                "status_code": 200,
+                "data": {
+                    "id": 77427,
+                    "available": true,
+                    "content": "{\"stage_name\":\"act47side_ex08\",\"opers\":[{\"name\":\"玛恩纳\"}]}"
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let cache_dir =
+        std::env::temp_dir().join(format!("maa-mcp-copilot-uri-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let config = ServerConfig {
+        install_root: Some(cache_dir.clone()),
+        copilot_get_base_url: Some(format!("http://{addr}/copilot/get")),
+        ..Default::default()
+    };
+    let server = make_server(config);
+    let session = initialize(&server);
+
+    let conn = call(
+        &server,
+        &session,
+        "maa_connect",
+        json!({"device_id": "emu-1"}),
+    );
+    assert_eq!(conn["result"]["isError"], false);
+
+    let submitted = call(
+        &server,
+        &session,
+        "maa_submit_job",
+        json!({
+            "device_id": "emu-1",
+            "idempotency_key": "maa-uri-test-1",
+            "tasks": [{
+                "type": "Copilot",
+                "params": {
+                    "copilot_list": [{
+                        "filename": "maa://77427",
+                        "is_raid": true
+                    }]
+                }
+            }]
+        }),
+    );
+    assert_eq!(submitted["result"]["isError"], false, "{submitted}");
+    let cached_file = cache_dir.join("copilots/copilot_77427.json");
+    assert!(cached_file.is_file());
+    let text = std::fs::read_to_string(&cached_file).unwrap();
+    assert!(text.contains("act47side_ex08"));
+
+    // Invalid maa:// URI is rejected cleanly as a tool error.
+    let bad = call(
+        &server,
+        &session,
+        "maa_submit_job",
+        json!({
+            "device_id": "emu-1",
+            "idempotency_key": "maa-uri-test-bad",
+            "tasks": [{
+                "type": "Copilot",
+                "params": { "filename": "maa://../etc/passwd" }
+            }]
+        }),
+    );
+    assert_eq!(bad["result"]["isError"], true);
+    assert_eq!(text_content(&bad)["code"], "COPILOT_FETCH_FAILED");
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
 fn loading_state_is_visible_and_engine_can_be_swapped_after_load() {
     let server = make_server(ServerConfig::default());
     server.set_loading_state("loading");

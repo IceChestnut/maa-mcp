@@ -94,6 +94,9 @@ pub struct ServerConfig {
     /// When `true` (default), `Fight` and `Copilot`-family tasks force `stone = 0`
     /// and reject any non-zero `stone`. Hot-reloadable via `PATCH /admin/config`.
     pub enforce_no_stone: bool,
+    /// Optional override for the PRTS.plus `/copilot/get` base URL used when
+    /// resolving `maa://<id>` URIs in `Copilot` / `SSSCopilot` tasks (tests / mirrors).
+    pub copilot_get_base_url: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -116,6 +119,7 @@ impl Default for ServerConfig {
             download_proxy: None,
             update_channel: DEFAULT_CHANNEL.into(),
             enforce_no_stone: true,
+            copilot_get_base_url: None,
         }
     }
 }
@@ -2157,6 +2161,10 @@ impl Server {
             Ok(tasks) => tasks,
             Err(error) => return Ok(failure_result(&error)),
         };
+        let tasks = match self.resolve_copilot_uris(tasks) {
+            Ok(tasks) => tasks,
+            Err(message) => return Ok(named_failure_result("COPILOT_FETCH_FAILED", &message)),
+        };
         let result = self.engine().submit(&device, tasks, idempotency_key);
         if let Ok(ref submitted) = result
             && let Ok(val) = serde_json::to_value(submitted)
@@ -2205,6 +2213,107 @@ impl Server {
             }
         }
         Ok(tasks)
+    }
+
+    /// Resolve `maa://<id>` URIs in `Copilot` / `SSSCopilot` tasks by fetching
+    /// the raw MaaCore JSON from PRTS.plus (`copilot/get/<id>`), caching it
+    /// under `<install_root>/copilots/copilot_<id>.json`, and rewriting
+    /// `filename` to the absolute local path so MaaCore can read it regardless
+    /// of caller cwd or host.
+    fn resolve_copilot_uris(&self, mut tasks: Vec<TaskSpec>) -> Result<Vec<TaskSpec>, String> {
+        for task in &mut tasks {
+            if !matches!(task.task_type.as_str(), "Copilot" | "SSSCopilot") {
+                continue;
+            }
+            let Some(params) = task.params.as_object_mut() else {
+                continue;
+            };
+            if let Some(raw) = params.get("filename").and_then(Value::as_str)
+                && let Some(id) = parse_maa_copilot_uri(raw)?
+            {
+                let resolved = self.fetch_and_cache_copilot(id)?;
+                params.insert("filename".into(), Value::String(resolved));
+            }
+            if let Some(list) = params.get_mut("copilot_list").and_then(Value::as_array_mut) {
+                for item in list {
+                    let Some(obj) = item.as_object_mut() else {
+                        continue;
+                    };
+                    if let Some(raw) = obj.get("filename").and_then(Value::as_str)
+                        && let Some(id) = parse_maa_copilot_uri(raw)?
+                    {
+                        let resolved = self.fetch_and_cache_copilot(id)?;
+                        obj.insert("filename".into(), Value::String(resolved));
+                    }
+                }
+            }
+        }
+        Ok(tasks)
+    }
+
+    fn fetch_and_cache_copilot(&self, id: u64) -> Result<String, String> {
+        let dir = self
+            .inner
+            .config
+            .install_root
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("maa-mcp"))
+            .join("copilots");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create copilot cache dir {}: {e}", dir.display()))?;
+        let target = dir.join(format!("copilot_{id}.json"));
+        if target.metadata().is_ok_and(|m| m.is_file() && m.len() > 2) {
+            let abs = std::fs::canonicalize(&target).unwrap_or(target);
+            return Ok(abs.display().to_string());
+        }
+
+        let base = self
+            .inner
+            .config
+            .copilot_get_base_url
+            .as_deref()
+            .unwrap_or("https://prts.maa.plus/copilot/get")
+            .trim_end_matches('/');
+        let url = format!("{base}/{id}");
+        let proxy = self.inner.runtime.lock().unwrap().download_proxy.clone();
+        let mut cfg_builder =
+            ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20)));
+        if let Some(proxy_url) = proxy.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Ok(p) = ureq::Proxy::new(proxy_url) {
+                cfg_builder = cfg_builder.proxy(Some(p));
+            }
+        } else {
+            cfg_builder = cfg_builder.proxy(ureq::Proxy::try_from_env());
+        }
+        let agent: ureq::Agent = cfg_builder.build().into();
+        let mut resp = agent
+            .get(&url)
+            .header("User-Agent", "maa-mcp")
+            .call()
+            .map_err(|e| format!("failed to fetch maa://{id} from {url}: {e}"))?;
+        let raw_text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("failed to read response for maa://{id}: {e}"))?;
+        let raw: Value = serde_json::from_str(&raw_text)
+            .map_err(|e| format!("invalid JSON response for maa://{id}: {e}"))?;
+        if raw.pointer("/data/available").and_then(Value::as_bool) == Some(false) {
+            return Err(format!("copilot maa://{id} is marked unavailable"));
+        }
+        let content = raw
+            .pointer("/data/content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("copilot maa://{id} response missing data.content"))?;
+        let _: Value = serde_json::from_str(content)
+            .map_err(|e| format!("copilot maa://{id} content is not valid JSON: {e}"))?;
+
+        let tmp = dir.join(format!("copilot_{id}.json.tmp"));
+        std::fs::write(&tmp, content.as_bytes())
+            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &target)
+            .map_err(|e| format!("failed to commit {}: {e}", target.display()))?;
+        let abs = std::fs::canonicalize(&target).unwrap_or(target);
+        Ok(abs.display().to_string())
     }
 
     fn new_session(&self) -> String {
@@ -2831,4 +2940,18 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+fn parse_maa_copilot_uri(raw: &str) -> Result<Option<u64>, String> {
+    let Some(rest) = raw.trim().strip_prefix("maa://") else {
+        return Ok(None);
+    };
+    let id_str = rest.trim_matches('/');
+    if id_str.is_empty() || !id_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid maa:// copilot URI: {raw}"));
+    }
+    let id = id_str
+        .parse::<u64>()
+        .map_err(|_| format!("invalid maa:// copilot ID: {raw}"))?;
+    Ok(Some(id))
 }
