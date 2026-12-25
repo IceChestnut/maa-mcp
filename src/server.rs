@@ -2020,6 +2020,7 @@ impl Server {
                     Err(error) => Ok(failure_result(&error)),
                 }
             }
+            "maa_click" => self.click_device(args),
             other => Err(RpcFailure::invalid(format!("unknown tool: {other}"))),
         }
     }
@@ -2128,6 +2129,55 @@ impl Server {
                 config.address
             ),
         ))
+    }
+
+    fn click_device(&self, args: &Map<String, Value>) -> Result<Value, RpcFailure> {
+        let device_id = require_str(args, "device_id")?;
+        let nx = args
+            .get("nx")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| RpcFailure::invalid("missing numeric argument: nx"))?;
+        let ny = args
+            .get("ny")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| RpcFailure::invalid("missing numeric argument: ny"))?;
+        if !(0.0..=1.0).contains(&nx) || !(0.0..=1.0).contains(&ny) {
+            return Err(RpcFailure::invalid("nx and ny must be within 0.0..=1.0"));
+        }
+        let device = DeviceId::new(device_id);
+        let status = match self.engine().device_status(&device) {
+            Ok(status) => status,
+            Err(error) => return Ok(failure_result(&error)),
+        };
+        if let Some(job_id) = status.active_job {
+            return Ok(failure_result(&ToolError::DeviceBusy {
+                device_id: device,
+                job_id,
+            }));
+        }
+        let Some(config) = self.playcover_launcher(device_id) else {
+            return Ok(named_failure_result(
+                "CLICK_UNSUPPORTED",
+                "PlayCover launcher is not configured for this device",
+            ));
+        };
+        let _ = self.inner.launcher.focus(&config);
+        match click_normalized(&config.address, nx, ny, Duration::from_secs(3)) {
+            Ok((x, y, width, height)) => {
+                self.log(
+                    "info",
+                    format!("mcp click {device_id} ({x},{y}) on {width}x{height}"),
+                );
+                Ok(success(&json!({
+                    "device_id": device_id,
+                    "x": x,
+                    "y": y,
+                    "width": width,
+                    "height": height,
+                })))
+            }
+            Err(message) => Ok(named_failure_result("CLICK_FAILED", &message)),
+        }
     }
 
     fn submit_job(&self, args: &Map<String, Value>) -> Result<Value, RpcFailure> {

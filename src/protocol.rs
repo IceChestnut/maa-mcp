@@ -144,6 +144,20 @@ pub fn tools() -> Vec<Value> {
             "description": "获取设备当前截图（MCP image content，PNG）。",
             "inputSchema": device_only
         }),
+        json!({
+            "name": "maa_click",
+            "description": "在设备画面按归一化坐标 (nx, ny ∈ [0,1]) 点击一次（有运行中 job 时拒绝）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string"},
+                    "nx": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "ny": {"type": "number", "minimum": 0.0, "maximum": 1.0}
+                },
+                "required": ["device_id", "nx", "ny"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 

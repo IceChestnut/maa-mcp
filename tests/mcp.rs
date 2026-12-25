@@ -191,11 +191,12 @@ fn http_streamable_roundtrip_runs_the_full_job_flow() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 12);
+    assert_eq!(names.len(), 13);
     assert!(names.contains(&"maa_submit_job"));
     assert!(names.contains(&"maa_get_job_events"));
     assert!(names.contains(&"maa_start_game"));
     assert!(names.contains(&"maa_stop_game"));
+    assert!(names.contains(&"maa_click"));
 
     let caps = send_http(
         addr,
@@ -779,6 +780,29 @@ fn submit_job_resolves_maa_copilot_uri_and_caches_locally() {
     assert_eq!(bad["result"]["isError"], true);
     assert_eq!(text_content(&bad)["code"], "COPILOT_FETCH_FAILED");
     let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn maa_click_validates_bounds_and_rejects_unconfigured_device() {
+    let server = make_server(ServerConfig::default());
+    let session = initialize(&server);
+
+    let oob = call(
+        &server,
+        &session,
+        "maa_click",
+        json!({"device_id": "emu-1", "nx": 1.5, "ny": 0.5}),
+    );
+    assert_eq!(oob["error"]["code"], -32602);
+
+    let uncfg = call(
+        &server,
+        &session,
+        "maa_click",
+        json!({"device_id": "emu-1", "nx": 0.5, "ny": 0.5}),
+    );
+    assert_eq!(uncfg["result"]["isError"], true);
+    assert_eq!(text_content(&uncfg)["code"], "CLICK_UNSUPPORTED");
 }
 
 #[test]
