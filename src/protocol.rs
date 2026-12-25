@@ -72,6 +72,11 @@ pub fn tools() -> Vec<Value> {
             "inputSchema": device_only
         }),
         json!({
+            "name": "maa_stop_game",
+            "description": "按服务端 PlayCover profile 优雅关闭游戏并释放内存（不经过 MaaCore）。",
+            "inputSchema": device_only
+        }),
+        json!({
             "name": "maa_submit_job",
             "description": "在设备上提交一个任务链 job，立即返回 job_id。必须带 idempotency_key。",
             "inputSchema": {

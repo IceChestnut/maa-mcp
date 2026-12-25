@@ -191,10 +191,11 @@ fn http_streamable_roundtrip_runs_the_full_job_flow() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 11);
+    assert_eq!(names.len(), 12);
     assert!(names.contains(&"maa_submit_job"));
     assert!(names.contains(&"maa_get_job_events"));
     assert!(names.contains(&"maa_start_game"));
+    assert!(names.contains(&"maa_stop_game"));
 
     let caps = send_http(
         addr,
@@ -532,6 +533,11 @@ impl GameLauncher for RecordingLauncher {
         *self.listener.lock().unwrap() = Some(listener);
         Ok(())
     }
+
+    fn stop(&self, _config: &PlayCoverLaunchConfig) -> Result<(), String> {
+        *self.listener.lock().unwrap() = None;
+        Ok(())
+    }
 }
 
 fn playcover_launcher_config(address: &str) -> PlayCoverLaunchConfig {
@@ -639,6 +645,53 @@ fn start_game_is_a_tool_error_without_launcher_config_or_during_a_job() {
     );
     assert_eq!(busy["result"]["isError"], true);
     assert_eq!(text_content(&busy)["code"], "DEVICE_BUSY");
+}
+
+#[test]
+fn stop_game_stops_running_playcover_and_reports_already_stopped() {
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = probe.local_addr().unwrap();
+    drop(probe);
+    let launcher = Arc::new(RecordingLauncher {
+        address,
+        calls: AtomicUsize::new(0),
+        listener: Mutex::new(None),
+    });
+    let mut config = ServerConfig::default();
+    config.playcover_launchers.insert(
+        "emu-1".into(),
+        playcover_launcher_config(&address.to_string()),
+    );
+    let engine = Engine::new(Arc::new(FakeBackend::new(&["emu-1"]))).unwrap();
+    let server = Server::with_launcher(engine, config, launcher.clone());
+    let session = initialize(&server);
+
+    // Initially not running -> already_stopped.
+    let resp = call(
+        &server,
+        &session,
+        "maa_stop_game",
+        json!({"device_id": "emu-1"}),
+    );
+    assert_eq!(resp["result"]["isError"], false);
+    assert_eq!(text_content(&resp)["state"], "already_stopped");
+
+    // Start then stop -> stopped and port closed.
+    let started = call(
+        &server,
+        &session,
+        "maa_start_game",
+        json!({"device_id": "emu-1"}),
+    );
+    assert_eq!(text_content(&started)["state"], "started");
+    let stopped = call(
+        &server,
+        &session,
+        "maa_stop_game",
+        json!({"device_id": "emu-1"}),
+    );
+    assert_eq!(stopped["result"]["isError"], false);
+    assert_eq!(text_content(&stopped)["state"], "stopped");
 }
 
 #[test]

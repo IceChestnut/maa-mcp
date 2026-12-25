@@ -65,7 +65,7 @@ pub struct ServerConfig {
     pub audit_log: Option<PathBuf>,
     /// Optional server-side path to MaaCore's `asst.log` for read-only tailing.
     pub maacore_log: Option<PathBuf>,
-    /// Optional server-side install root (contains `install.json`) for `/admin/install`.
+    /// Optional server-side install root (the data dir; contains `install.json`) for `/admin/install`.
     pub install_root: Option<PathBuf>,
     /// Optional path to `config.json`. When set, hot-reloadable changes made
     /// through `/admin/config` and runtime PlayCover device edits are written
@@ -455,6 +455,20 @@ impl Server {
             if request.method != "GET" {
                 return HttpResponse::text(405, "method not allowed").with_header("Allow", "GET");
             }
+            if !self.origin_allowed(request) {
+                return admin_error(403, "FORBIDDEN_ORIGIN", "origin is not allowed");
+            }
+            if let Err(response) = self.authenticate_admin(request) {
+                // Browser navigation cannot attach an Authorization header, so
+                // an unauthenticated request gets a tiny token-entry shell that
+                // fetches the real console HTML with the header. The console
+                // itself is never served without admin authentication.
+                return HttpResponse {
+                    status: response.status,
+                    headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                    body: include_str!("admin_login.html").as_bytes().to_vec(),
+                };
+            }
             return HttpResponse {
                 status: 200,
                 headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
@@ -744,6 +758,32 @@ impl Server {
                     Err(failure) => admin_error(400, "INVALID_PARAMS", &failure.message),
                 };
             }
+            if let Some(device_id) = rest.strip_suffix("/stop-game")
+                && !device_id.is_empty()
+                && !device_id.contains('/')
+            {
+                let lock = self.device_op_lock(device_id);
+                let _guard = lock.lock().unwrap();
+                self.log("info", format!("admin stop-game device {device_id}"));
+                let mut args = Map::new();
+                args.insert("device_id".into(), json!(device_id));
+                return match self.stop_game(&args) {
+                    Ok(val) => {
+                        let is_err = val.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                        let text = val
+                            .pointer("/content/0/text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("{}");
+                        let parsed = serde_json::from_str::<Value>(text).unwrap_or(json!({}));
+                        if is_err {
+                            HttpResponse::json(409, json!({"error": parsed}))
+                        } else {
+                            HttpResponse::json(200, parsed)
+                        }
+                    }
+                    Err(failure) => admin_error(400, "INVALID_PARAMS", &failure.message),
+                };
+            }
             if let Some(device_id) = rest.strip_suffix("/click")
                 && !device_id.is_empty()
                 && !device_id.contains('/')
@@ -960,6 +1000,25 @@ impl Server {
                 "install_root is not configured",
             );
         };
+        // Updating swaps the library/resources on disk; it is only safe when
+        // no job is using them. Refuse before touching the network or disk.
+        let active_jobs: Vec<String> = self
+            .engine()
+            .list_jobs()
+            .into_iter()
+            .filter(|job| !job.state.is_terminal())
+            .map(|job| job.job_id.as_str().to_owned())
+            .collect();
+        if !active_jobs.is_empty() {
+            return admin_error(
+                409,
+                "JOBS_ACTIVE",
+                &format!(
+                    "cannot update MaaCore while jobs are active: {}",
+                    active_jobs.join(", ")
+                ),
+            );
+        }
         let paths = InstallPaths::new(root.clone());
         let (proxy, channel) = {
             let rt = self.inner.runtime.lock().unwrap();
@@ -1913,6 +1972,7 @@ impl Server {
                 tool_result(self.engine().connect(&device))
             }
             "maa_start_game" => self.start_game(args),
+            "maa_stop_game" => self.stop_game(args),
             "maa_submit_job" => self.submit_job(args),
             "maa_get_job" => {
                 let job = JobId::new(require_str(args, "job_id")?);
@@ -2009,6 +2069,60 @@ impl Server {
         Ok(named_failure_result(
             "START_FAILED",
             &format!("timed out waiting for PlayTools at {}", config.address),
+        ))
+    }
+
+    fn stop_game(&self, args: &Map<String, Value>) -> Result<Value, RpcFailure> {
+        let device = DeviceId::new(require_str(args, "device_id")?);
+        let status = match self.engine().device_status(&device) {
+            Ok(status) => status,
+            Err(error) => return Ok(failure_result(&error)),
+        };
+        if let Some(job_id) = &status.active_job {
+            return Ok(failure_result(&ToolError::DeviceBusy {
+                device_id: device.clone(),
+                job_id: job_id.clone(),
+            }));
+        }
+        let Some(config) = self.playcover_launcher(device.as_str()) else {
+            return Ok(named_failure_result(
+                "STOP_FAILED",
+                "no PlayCover launcher is configured for this device",
+            ));
+        };
+        if !is_open(&config.address, config.probe_timeout) {
+            return Ok(success(&json!({
+                "device_id": device.as_str(),
+                "state": "already_stopped",
+                "address": config.address,
+            })));
+        }
+        let started_at = Instant::now();
+        if let Err(message) = self.inner.launcher.stop(&config) {
+            return Ok(named_failure_result("STOP_FAILED", &message));
+        }
+        let stop_timeout = config.launch_timeout.min(Duration::from_secs(10));
+        let deadline = started_at + stop_timeout;
+        loop {
+            if !is_open(&config.address, config.probe_timeout) {
+                return Ok(success(&json!({
+                    "device_id": device.as_str(),
+                    "state": "stopped",
+                    "address": config.address,
+                    "elapsed_ms": started_at.elapsed().as_millis() as u64,
+                })));
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(config.poll_interval);
+        }
+        Ok(named_failure_result(
+            "STOP_FAILED",
+            &format!(
+                "timed out waiting for PlayTools at {} to close",
+                config.address
+            ),
         ))
     }
 
@@ -2574,26 +2688,113 @@ fn read_request(stream: &mut TcpStream) -> io::Result<HttpRequest> {
             headers.push((name.trim().to_string(), value.trim().to_string()));
         }
     }
-    let content_length = headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.parse::<usize>().ok())
-        .unwrap_or(0);
     let body_start = header_end + 4;
-    while buf.len() < body_start + content_length {
-        let n = stream.read(&mut chunk)?;
-        if n == 0 {
-            break;
+    let chunked = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("transfer-encoding")
+            && value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+    });
+    let body = if chunked {
+        read_chunked_body(stream, buf[body_start..].to_vec())?
+    } else {
+        let content_length = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        while buf.len() < body_start + content_length {
+            let n = stream.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
         }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    let body = buf[body_start..(body_start + content_length).min(buf.len())].to_vec();
+        buf[body_start..(body_start + content_length).min(buf.len())].to_vec()
+    };
     Ok(HttpRequest {
         method,
         path,
         headers,
         body,
     })
+}
+
+/// Upper bound for a chunked request body; matches the largest accepted
+/// `max_body_bytes` so a misbehaving client cannot grow memory without bound.
+const MAX_CHUNKED_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+fn invalid_data(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn read_more_request_bytes(stream: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<()> {
+    let mut chunk = [0u8; 4096];
+    let n = stream.read(&mut chunk)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "unexpected EOF in chunked request body",
+        ));
+    }
+    buf.extend_from_slice(&chunk[..n]);
+    Ok(())
+}
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` request body.
+///
+/// `pending` is any body bytes already read together with the headers.
+fn read_chunked_body(stream: &mut TcpStream, mut pending: Vec<u8>) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let line_end = loop {
+            if let Some(offset) = find_subslice(&pending[pos..], b"\r\n") {
+                break pos + offset;
+            }
+            read_more_request_bytes(stream, &mut pending)?;
+        };
+        let line = std::str::from_utf8(&pending[pos..line_end])
+            .map_err(|_| invalid_data("invalid chunk size line"))?;
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        let size =
+            usize::from_str_radix(size_text, 16).map_err(|_| invalid_data("invalid chunk size"))?;
+        pos = line_end + 2;
+        if size == 0 {
+            // Consume optional trailer headers until the terminating blank line.
+            loop {
+                let trailer_end = loop {
+                    if let Some(offset) = find_subslice(&pending[pos..], b"\r\n") {
+                        break pos + offset;
+                    }
+                    read_more_request_bytes(stream, &mut pending)?;
+                };
+                let empty = trailer_end == pos;
+                pos = trailer_end + 2;
+                if empty {
+                    return Ok(body);
+                }
+            }
+        }
+        let new_len = body
+            .len()
+            .checked_add(size)
+            .filter(|len| *len <= MAX_CHUNKED_BODY_BYTES)
+            .ok_or_else(|| invalid_data("chunked request body too large"))?;
+        let chunk_end = pos
+            .checked_add(size)
+            .and_then(|end| end.checked_add(2))
+            .ok_or_else(|| invalid_data("chunk size overflow"))?;
+        while pending.len() < chunk_end {
+            read_more_request_bytes(stream, &mut pending)?;
+        }
+        body.extend_from_slice(&pending[pos..pos + size]);
+        if &pending[pos + size..chunk_end] != b"\r\n" {
+            return Err(invalid_data("missing CRLF after chunk"));
+        }
+        debug_assert_eq!(body.len(), new_len);
+        pos = chunk_end;
+    }
 }
 
 fn write_response(stream: &mut TcpStream, response: &HttpResponse) -> io::Result<()> {

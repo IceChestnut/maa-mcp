@@ -65,6 +65,11 @@ pub trait GameLauncher: Send + Sync {
     fn focus(&self, _config: &PlayCoverLaunchConfig) -> Result<(), String> {
         Ok(())
     }
+
+    /// Gracefully stop the game client to release memory.
+    fn stop(&self, _config: &PlayCoverLaunchConfig) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The macOS PlayCover launcher: `open -a <app>` with `open -b <bundle_id>`
@@ -98,6 +103,35 @@ impl GameLauncher for PlayCoverLauncher {
                 String::from_utf8_lossy(&output.stderr).trim()
             )),
             Err(error) => Err(format!("could not run open: {error}")),
+        }
+    }
+
+    fn stop(&self, config: &PlayCoverLaunchConfig) -> Result<(), String> {
+        let valid_bundle = !config.bundle_id.is_empty()
+            && config
+                .bundle_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+        if !valid_bundle {
+            return Err(format!("invalid bundle_id: {}", config.bundle_id));
+        }
+        // 1. Ask macOS to quit the PlayCover app gracefully via its bundle id.
+        let script = format!("tell application id \"{}\" to quit", config.bundle_id);
+        let _ = Command::new("osascript").arg("-e").arg(&script).output();
+
+        // Wait briefly for PlayTools to drop before falling back to pkill.
+        for _ in 0..6 {
+            if !is_open(&config.address, config.probe_timeout) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+
+        // 2. Fallback: terminate the PlayCover container app process directly.
+        let app_pattern = config.resolved_app_path().display().to_string();
+        match Command::new("pkill").arg("-f").arg(&app_pattern).output() {
+            Ok(_) => Ok(()),
+            Err(error) => Err(format!("could not run pkill for {app_pattern}: {error}")),
         }
     }
 }
