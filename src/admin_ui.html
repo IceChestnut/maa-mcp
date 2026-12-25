@@ -237,6 +237,7 @@ async function refreshDevices() {
       <td class="nowrap">${x.playtools_reachable === undefined ? '-' : (x.playtools_reachable ? '<span class="ok">通</span>' : '<span class="err">不通</span>')}</td>
       <td class="nowrap"><div class="actions">
         <button ${(!ready || busy) ? 'disabled' : ''}${busyTip} onclick="devAction('${esc(x.device_id)}','start-game')">启动</button>
+        <button ${(!ready || busy) ? 'disabled' : ''}${busyTip} onclick="devAction('${esc(x.device_id)}','stop-game')">关闭</button>
         <button ${(!ready || busy || connected) ? 'disabled' : ''}${busyTip} onclick="devAction('${esc(x.device_id)}','connect')">连接</button>
         <button ${(!ready || busy || !connected) ? 'disabled' : ''}${busyTip} onclick="devAction('${esc(x.device_id)}','disconnect')">断开</button>
         <button ${busy ? 'disabled' : ''}${busyTip} onclick="removeDevice('${esc(x.device_id)}')">移除</button>
