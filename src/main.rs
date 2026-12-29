@@ -9,16 +9,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use maa_mcp::config::{
-    AUDIT_LOG_NAME, INSTANCE_LOCK_NAME, USER_DIR_NAME, config_file_path, discover_installed_core,
-    load_file_config,
+    AUDIT_LOG_NAME, INSTANCE_LOCK_NAME, USER_DIR_NAME, VDISP_DIR_NAME, config_file_path,
+    discover_installed_core, load_file_config,
 };
 use maa_mcp::installer::{DEFAULT_CHANNEL, DEFAULT_MANIFEST_BASE, manifest_url, parse_manifest};
 use maa_mcp::tool::{
     Engine, EngineConfig, FakeBackend, MaaCoreBackend, MaaCoreConfig, MaaCoreDeviceConfig,
 };
+use maa_mcp::vdisp::{ensure_adb_proxy_shim, run_adb_proxy_command};
 use maa_mcp::{
-    AccessToken, DEFAULT_BIND, HttpClient, InstallPaths, PlayCoverLaunchConfig, Server,
-    ServerConfig, UreqClient, install_manifest, serve, verify_installed,
+    AccessToken, AndroidVdispConfig, DEFAULT_BIND, HttpClient, InstallPaths, PlayCoverLaunchConfig,
+    Server, ServerConfig, UreqClient, install_manifest, serve, verify_installed,
 };
 
 struct Options {
@@ -34,6 +35,7 @@ struct Options {
     instance_lock: Option<PathBuf>,
     delay_ms: Option<u64>,
     playcover: Vec<(String, PlayCoverLaunchConfig)>,
+    android_vdisp: Vec<(String, AndroidVdispConfig)>,
     core_library: Option<PathBuf>,
     core_resource: Option<PathBuf>,
     core_user_dir: Option<PathBuf>,
@@ -44,9 +46,10 @@ fn usage() -> &'static str {
                     \x20             [--token TOKEN]... [--readonly-token TOKEN]... [--origin ORIGIN]...\n\
                     \x20             [--admin-token TOKEN] [--admin-write-token TOKEN] [--allow-cidr CIDR]...\n\
                     \x20             [--audit-log PATH] [--instance-lock PATH]\n\
-                    \x20             [--playcover DEVICE=BUNDLE_ID@ADDRESS]... [--delay-ms N]\n\
+                    \x20             [--playcover DEVICE=BUNDLE_ID@ADDRESS]... [--android-vdisp DEVICE=PACKAGE@ADDRESS]... [--delay-ms N]\n\
                     \x20             [--maa-core-library PATH] [--maa-core-resource PATH] [--maa-core-user-dir PATH]\n\
                     \x20             maa-mcp install|update|verify|status [--config-dir|--root PATH] [--channel CHANNEL] ...\n\
+                    \x20             maa-mcp adb-proxy --dir PATH [--real-adb PATH] -- <adb args...>\n\
      Defaults: --config-dir $MAA_MCP_HOME or ~/.maa-mcp (loads config.json, auto-discovers installed MaaCore, writes audit.jsonl & instance.lock).\n\
      CLI flags override config.json. Uses FakeBackend if no MaaCore is configured or installed."
 }
@@ -65,6 +68,7 @@ fn parse_args() -> Result<Options, String> {
         instance_lock: None,
         delay_ms: None,
         playcover: Vec::new(),
+        android_vdisp: Vec::new(),
         core_library: None,
         core_resource: None,
         core_user_dir: None,
@@ -118,6 +122,19 @@ fn parse_args() -> Result<Options, String> {
                 options.playcover.push((
                     device.to_string(),
                     PlayCoverLaunchConfig::new(bundle_id, address),
+                ));
+            }
+            "--android-vdisp" => {
+                let raw = value("--android-vdisp")?;
+                let Some((device, rest)) = raw.split_once('=') else {
+                    return Err("--android-vdisp expects DEVICE=PACKAGE@ADDRESS".into());
+                };
+                let Some((package, address)) = rest.split_once('@') else {
+                    return Err("--android-vdisp expects DEVICE=PACKAGE@ADDRESS".into());
+                };
+                options.android_vdisp.push((
+                    device.to_string(),
+                    AndroidVdispConfig::new(package, address),
                 ));
             }
             "--maa-core-library" => {
@@ -256,6 +273,17 @@ fn run_install_command(command: &str, args: &[String]) -> Result<(), Box<dyn std
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let all_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(command) = all_args.first()
+        && command == "adb-proxy"
+    {
+        match run_adb_proxy_command(&all_args[1..]) {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(command) = all_args.first()
         && matches!(command.as_str(), "install" | "update" | "verify" | "status")
     {
         return run_install_command(command, &all_args[1..]);
@@ -324,12 +352,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         playcover_map.insert(device, launch);
     }
 
+    let mut android_vdisp_map = std::collections::BTreeMap::new();
+    if let Some(entries) = file_cfg.android_vdisp {
+        for (device, entry) in entries {
+            android_vdisp_map.insert(device, entry);
+        }
+    }
+    for (device, vdisp) in options.android_vdisp {
+        android_vdisp_map.insert(device, vdisp);
+    }
+
     let mut devices = if !options.devices.is_empty() {
         options.devices
     } else {
         file_cfg.devices.unwrap_or_default()
     };
     for device in playcover_map.keys() {
+        if !devices.contains(device) {
+            devices.push(device.clone());
+        }
+    }
+    for device in android_vdisp_map.keys() {
         if !devices.contains(device) {
             devices.push(device.clone());
         }
@@ -355,7 +398,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let core_user_dir = options
         .core_user_dir
         .or(file_cfg.maa_core_user_dir)
-        .or_else(|| resolved_core.is_some().then(|| config_dir.join(USER_DIR_NAME)));
+        .or_else(|| {
+            resolved_core
+                .is_some()
+                .then(|| config_dir.join(USER_DIR_NAME))
+        });
 
     if let Some(parent) = instance_lock.parent()
         && !parent.as_os_str().is_empty()
@@ -373,13 +420,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let vdisp_state_root = config_dir.join(VDISP_DIR_NAME);
+    let mut vdisp_shims = std::collections::BTreeMap::new();
+    for (device, vdisp_cfg) in &android_vdisp_map {
+        let paths = ensure_adb_proxy_shim(&vdisp_state_root, device, vdisp_cfg)?;
+        vdisp_shims.insert(device.clone(), paths.shim);
+    }
+
     let mut pending_core: Option<MaaCoreConfig> = None;
     let engine = if let Some((library, resource)) = &resolved_core {
         let profiles = devices
             .iter()
-            .map(|id| match playcover_map.get(id) {
-                Some(launch) => MaaCoreDeviceConfig::playcover(id.clone(), launch.address.clone()),
-                None => MaaCoreDeviceConfig::new(id.clone(), "emulator-5554"),
+            .map(|id| {
+                if let Some(launch) = playcover_map.get(id) {
+                    MaaCoreDeviceConfig::playcover(id.clone(), launch.address.clone())
+                } else if let Some(vdisp_cfg) = android_vdisp_map.get(id) {
+                    let shim = vdisp_shims
+                        .get(id)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| vdisp_cfg.adb_bin().to_owned());
+                    MaaCoreDeviceConfig::android_vdisp(id.clone(), shim, vdisp_cfg.address.clone())
+                } else {
+                    MaaCoreDeviceConfig::new(id.clone(), "emulator-5554")
+                }
             })
             .collect();
         let mut core = MaaCoreConfig::new(library.clone(), resource.clone(), profiles);
@@ -391,8 +454,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Engine::new(Arc::new(FakeBackend::new(&device_refs)))?
     } else {
         let device_refs: Vec<&str> = devices.iter().map(String::as_str).collect();
-        let backend =
-            FakeBackend::new(&device_refs).with_delay(Duration::from_millis(delay_ms));
+        let backend = FakeBackend::new(&device_refs).with_delay(Duration::from_millis(delay_ms));
         Engine::new(Arc::new(backend))?
     };
 
@@ -421,10 +483,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|dir| dir.join("debug").join("asst.log")),
         install_root: Some(config_dir.clone()),
         config_file: Some(config_file),
+        vdisp_state_root: Some(vdisp_state_root),
         ..ServerConfig::default()
     };
     for (device, launch) in playcover_map {
         config.playcover_launchers.insert(device, launch);
+    }
+    for (device, vdisp) in android_vdisp_map {
+        config.android_vdisp_launchers.insert(device, vdisp);
     }
     let server = Server::new(engine, config);
     server.log(
@@ -434,9 +500,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             config_dir.display()
         ),
     );
-    if auto_discovered
-        && let Some((lib, _)) = &resolved_core
-    {
+    if auto_discovered && let Some((lib, _)) = &resolved_core {
         server.log(
             "info",
             format!("auto-discovered MaaCore from {}", lib.display()),

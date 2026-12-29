@@ -10,11 +10,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::installer::{InstallPaths, find_library};
 use crate::launcher::PlayCoverLaunchConfig;
+use crate::vdisp::AndroidVdispConfig;
 
 pub const CONFIG_FILE_NAME: &str = "config.json";
 pub const AUDIT_LOG_NAME: &str = "audit.jsonl";
 pub const INSTANCE_LOCK_NAME: &str = "instance.lock";
 pub const USER_DIR_NAME: &str = "user";
+pub const VDISP_DIR_NAME: &str = "vdisp";
 
 /// Serializable PlayCover launcher entry stored in `config.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +96,8 @@ pub struct FileConfig {
     pub maa_core_user_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playcover: Option<BTreeMap<String, PlayCoverConfigEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_vdisp: Option<BTreeMap<String, AndroidVdispConfig>>,
 }
 
 pub fn config_file_path(config_dir: &Path) -> PathBuf {
@@ -109,7 +113,10 @@ pub fn load_file_config(path: &Path) -> Result<Option<FileConfig>, String> {
             Ok(Some(cfg))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!("failed to read config file {}: {err}", path.display())),
+        Err(err) => Err(format!(
+            "failed to read config file {}: {err}",
+            path.display()
+        )),
     }
 }
 

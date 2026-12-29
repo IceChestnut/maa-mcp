@@ -95,6 +95,23 @@ impl MaaCoreDeviceConfig {
             touch_mode: Some("MacPlayTools".into()),
         }
     }
+
+    /// An Android virtual display profile driven through `maa-mcp adb-proxy`.
+    /// Uses `adb` touch mode so taps/swipes pass through the proxy and receive
+    /// `-d <display_id>`, avoiding touches leaking onto the physical main screen.
+    pub fn android_vdisp(
+        id: impl Into<DeviceId>,
+        adb_proxy_path: impl Into<String>,
+        address: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            adb_path: adb_proxy_path.into(),
+            address: address.into(),
+            connection_config: default_connection_config().into(),
+            touch_mode: Some("adb".into()),
+        }
+    }
 }
 
 fn default_connection_config() -> &'static str {

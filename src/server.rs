@@ -28,6 +28,7 @@ use crate::launcher::{
     GameLauncher, PlayCoverLaunchConfig, PlayCoverLauncher, click_normalized, is_open,
 };
 use crate::protocol;
+use crate::vdisp::{AndroidVdispConfig, AndroidVdispManager};
 
 /// Default listen address: loopback only.
 pub const DEFAULT_BIND: &str = "127.0.0.1:8765";
@@ -75,6 +76,10 @@ pub struct ServerConfig {
     pub max_daemon_logs: usize,
     /// Per-device PlayCover launch configuration (server-side only).
     pub playcover_launchers: HashMap<String, PlayCoverLaunchConfig>,
+    /// Per-device Android virtual display launch configuration (server-side only).
+    pub android_vdisp_launchers: HashMap<String, AndroidVdispConfig>,
+    /// Directory where per-device Android virtual display shims and frame caches live.
+    pub vdisp_state_root: Option<PathBuf>,
     /// Optional bearer token for read-only `/admin/*` endpoints.
     /// When empty and `tokens` is non-empty, `/admin/*` rejects requests to
     /// avoid exposing the admin plane without authentication.
@@ -113,6 +118,8 @@ impl Default for ServerConfig {
             config_file: None,
             max_daemon_logs: 500,
             playcover_launchers: HashMap::new(),
+            android_vdisp_launchers: HashMap::new(),
+            vdisp_state_root: None,
             admin_token: None,
             admin_write_token: None,
             allowed_cidrs: Vec::new(),
@@ -171,6 +178,7 @@ struct RuntimeConfig {
     download_proxy: Option<String>,
     update_channel: String,
     playcover_launchers: HashMap<String, PlayCoverLaunchConfig>,
+    android_vdisp_launchers: HashMap<String, AndroidVdispConfig>,
     enforce_no_stone: bool,
 }
 
@@ -349,6 +357,7 @@ struct ServerInner {
     loading_state: Mutex<String>,
     daemon_logs: Mutex<VecDeque<Value>>,
     launcher: Arc<dyn GameLauncher>,
+    vdisp: Arc<AndroidVdispManager>,
     device_ops: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     events: EventHub,
 }
@@ -372,8 +381,13 @@ impl Server {
             update_channel: validate_update_channel(&config.update_channel)
                 .unwrap_or_else(|_| DEFAULT_CHANNEL.into()),
             playcover_launchers: config.playcover_launchers.clone(),
+            android_vdisp_launchers: config.android_vdisp_launchers.clone(),
             enforce_no_stone: config.enforce_no_stone,
         };
+        let vdisp_root = config
+            .vdisp_state_root
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("maa-mcp-vdisp"));
         Self {
             inner: Arc::new(ServerInner {
                 engine: Mutex::new(engine),
@@ -385,6 +399,7 @@ impl Server {
                 loading_state: Mutex::new("ready".into()),
                 daemon_logs: Mutex::new(VecDeque::new()),
                 launcher,
+                vdisp: Arc::new(AndroidVdispManager::new(vdisp_root)),
                 device_ops: Mutex::new(HashMap::new()),
                 events: EventHub::new(),
             }),
@@ -808,6 +823,16 @@ impl Server {
             .cloned()
     }
 
+    fn android_vdisp_launcher(&self, device_id: &str) -> Option<AndroidVdispConfig> {
+        self.inner
+            .runtime
+            .lock()
+            .unwrap()
+            .android_vdisp_launchers
+            .get(device_id)
+            .cloned()
+    }
+
     fn admin_add_device(&self, body: &[u8]) -> HttpResponse {
         let Ok(value) = serde_json::from_slice::<Value>(body) else {
             return admin_error(400, "INVALID_PARAMS", "body must be valid JSON");
@@ -863,10 +888,12 @@ impl Server {
         let id = DeviceId::new(device_id);
         match self.engine().remove_device(&id) {
             Ok(()) => {
+                self.inner.vdisp.stop(device_id);
                 let snapshot = {
                     let mut runtime = self.inner.runtime.lock().unwrap();
-                    let removed = runtime.playcover_launchers.remove(device_id).is_some();
-                    removed.then(|| runtime.clone())
+                    let removed_pc = runtime.playcover_launchers.remove(device_id).is_some();
+                    let removed_vd = runtime.android_vdisp_launchers.remove(device_id).is_some();
+                    (removed_pc || removed_vd).then(|| runtime.clone())
                 };
                 if let Some(snapshot) = snapshot {
                     self.persist_runtime_config(&snapshot);
@@ -911,15 +938,19 @@ impl Server {
                 },
             );
         }
-        let Some(config) = self.playcover_launcher(device_id) else {
+        let click_result = if let Some(config) = self.playcover_launcher(device_id) {
+            let _ = self.inner.launcher.focus(&config);
+            click_normalized(&config.address, nx, ny, Duration::from_secs(3))
+        } else if self.android_vdisp_launcher(device_id).is_some() {
+            self.inner.vdisp.click_normalized(device_id, nx, ny)
+        } else {
             return admin_error(
                 409,
                 "CLICK_UNSUPPORTED",
-                "PlayCover launcher is not configured for this device",
+                "PlayCover or Android virtual display launcher is not configured for this device",
             );
         };
-        let _ = self.inner.launcher.focus(&config);
-        match click_normalized(&config.address, nx, ny, Duration::from_secs(3)) {
+        match click_result {
             Ok((x, y, width, height)) => {
                 self.log(
                     "info",
@@ -1235,6 +1266,12 @@ impl Server {
             .map(|(k, v)| (k.clone(), crate::config::PlayCoverConfigEntry::from(v)))
             .collect::<std::collections::BTreeMap<_, _>>();
         file_cfg.playcover = (!playcover.is_empty()).then_some(playcover);
+        let android_vdisp = snapshot
+            .android_vdisp_launchers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        file_cfg.android_vdisp = (!android_vdisp.is_empty()).then_some(android_vdisp);
         match crate::config::save_file_config(path, &file_cfg) {
             Ok(()) => true,
             Err(err) => {
@@ -1312,6 +1349,13 @@ impl Server {
                     value["playtools_address"] = json!(launch.address);
                     value["playtools_reachable"] =
                         json!(is_open(&launch.address, launch.probe_timeout));
+                }
+                if let Some(vdisp_cfg) = self.android_vdisp_launcher(status.device_id.as_str()) {
+                    let rt = self.inner.vdisp.status(status.device_id.as_str());
+                    value["vdisp_address"] = json!(vdisp_cfg.address);
+                    value["vdisp_running"] = json!(rt.running);
+                    value["vdisp_display_id"] = json!(rt.display_id);
+                    value["vdisp_has_frame"] = json!(rt.has_frame);
                 }
                 value
             })
@@ -1686,6 +1730,19 @@ impl Server {
                 })
             })
             .collect();
+        let android_vdisp_devices: Vec<Value> = rt
+            .android_vdisp_launchers
+            .iter()
+            .map(|(device_id, vdisp)| {
+                json!({
+                    "device_id": device_id,
+                    "package": vdisp.package,
+                    "address": vdisp.address,
+                    "display": vdisp.display_spec(),
+                    "max_fps": vdisp.max_fps,
+                })
+            })
+            .collect();
         HttpResponse::json(
             200,
             json!({
@@ -1710,6 +1767,7 @@ impl Server {
                     "download_proxy": rt.download_proxy,
                     "update_channel": rt.update_channel,
                     "playcover_launchers": playcover_devices,
+                    "android_vdisp_launchers": android_vdisp_devices,
                     "enforce_no_stone": rt.enforce_no_stone,
                 },
             }),
@@ -2037,10 +2095,30 @@ impl Server {
                 job_id: job_id.clone(),
             }));
         }
+        if let Some(vdisp_cfg) = self.android_vdisp_launcher(device.as_str()) {
+            let started_at = Instant::now();
+            return match self.inner.vdisp.start(device.as_str(), &vdisp_cfg) {
+                Ok((already_running, display_id)) => {
+                    let state = if already_running {
+                        "already_running"
+                    } else {
+                        "started"
+                    };
+                    Ok(success(&json!({
+                        "device_id": device.as_str(),
+                        "state": state,
+                        "address": vdisp_cfg.address,
+                        "display_id": display_id,
+                        "elapsed_ms": started_at.elapsed().as_millis() as u64,
+                    })))
+                }
+                Err(message) => Ok(named_failure_result("START_FAILED", &message)),
+            };
+        }
         let Some(config) = self.playcover_launcher(device.as_str()) else {
             return Ok(named_failure_result(
                 "START_FAILED",
-                "no PlayCover launcher is configured for this device",
+                "no PlayCover or Android virtual display launcher is configured for this device",
             ));
         };
         if status.state == DeviceState::Ready || is_open(&config.address, config.probe_timeout) {
@@ -2089,10 +2167,18 @@ impl Server {
                 job_id: job_id.clone(),
             }));
         }
+        if let Some(vdisp_cfg) = self.android_vdisp_launcher(device.as_str()) {
+            let stopped = self.inner.vdisp.stop(device.as_str());
+            return Ok(success(&json!({
+                "device_id": device.as_str(),
+                "state": if stopped { "stopped" } else { "already_stopped" },
+                "address": vdisp_cfg.address,
+            })));
+        }
         let Some(config) = self.playcover_launcher(device.as_str()) else {
             return Ok(named_failure_result(
                 "STOP_FAILED",
-                "no PlayCover launcher is configured for this device",
+                "no PlayCover or Android virtual display launcher is configured for this device",
             ));
         };
         if !is_open(&config.address, config.probe_timeout) {
@@ -2155,14 +2241,18 @@ impl Server {
                 job_id,
             }));
         }
-        let Some(config) = self.playcover_launcher(device_id) else {
+        let click_result = if let Some(config) = self.playcover_launcher(device_id) {
+            let _ = self.inner.launcher.focus(&config);
+            click_normalized(&config.address, nx, ny, Duration::from_secs(3))
+        } else if self.android_vdisp_launcher(device_id).is_some() {
+            self.inner.vdisp.click_normalized(device_id, nx, ny)
+        } else {
             return Ok(named_failure_result(
                 "CLICK_UNSUPPORTED",
-                "PlayCover launcher is not configured for this device",
+                "PlayCover or Android virtual display launcher is not configured for this device",
             ));
         };
-        let _ = self.inner.launcher.focus(&config);
-        match click_normalized(&config.address, nx, ny, Duration::from_secs(3)) {
+        match click_result {
             Ok((x, y, width, height)) => {
                 self.log(
                     "info",

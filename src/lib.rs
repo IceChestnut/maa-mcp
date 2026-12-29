@@ -10,6 +10,7 @@ pub mod launcher;
 pub mod protocol;
 pub mod server;
 pub mod tool;
+pub mod vdisp;
 
 pub use installer::{
     HttpClient, InstallPaths, InstallRecord, UreqClient, install_latest, install_manifest,
@@ -19,3 +20,4 @@ pub use launcher::{GameLauncher, PlayCoverLaunchConfig, PlayCoverLauncher};
 pub use server::{
     AccessToken, DEFAULT_BIND, HttpRequest, HttpResponse, Server, ServerConfig, serve,
 };
+pub use vdisp::{AndroidVdispConfig, AndroidVdispManager};
